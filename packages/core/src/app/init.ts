@@ -12,6 +12,7 @@ import koaLogger from 'koa-logger';
 import { nanoid } from 'nanoid';
 
 import { EnvSet } from '#src/env-set/index.js';
+import { annotateResolvedTenant, koaTraceAnnotator } from '#src/middleware/koa-tracing.js';
 import { TenantNotFoundError, tenantPool } from '#src/tenants/index.js';
 import { getConsoleLogFromContext } from '#src/utils/console.js';
 import { buildAppInsightsTelemetry } from '#src/utils/request.js';
@@ -67,6 +68,11 @@ export default async function initApp(
     ctx.set('Logto-Core-Request-Id', requestId);
   });
 
+  // OpenTelemetry inbound tracing annotations; only the active server span is annotated.
+  if (EnvSet.values.isDevFeaturesEnabled) {
+    app.use(koaTraceAnnotator);
+  }
+
   app.use(async (ctx, next) => {
     if (EnvSet.values.isDomainBasedMultiTenancy && ['/status', '/'].includes(ctx.URL.pathname)) {
       ctx.status = 204;
@@ -95,6 +101,8 @@ export default async function initApp(
     if (!tenant) {
       return next();
     }
+
+    annotateResolvedTenant(ctx, tenant.id, isCustomDomain);
 
     // The request slot is reserved by `tenantPool.get()` so the database pool stays alive until
     // this request finishes; release it exactly once here.
