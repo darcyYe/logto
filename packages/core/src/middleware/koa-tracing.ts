@@ -1,4 +1,3 @@
-import { adminTenantId } from '@logto/schemas';
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import type { Span } from '@opentelemetry/api';
 import type { Context, Next } from 'koa';
@@ -98,7 +97,7 @@ const stripTenantPrefix = (path: string, tenantId: string | undefined, url: URL)
 
   const adminEndpoint = findEndpoint(url, EnvSet.values.adminUrlSet.deduplicated());
 
-  if (tenantId === adminTenantId && adminEndpoint) {
+  if (adminEndpoint) {
     const adminPrefix = normalizePathname(adminEndpoint.pathname);
 
     // An admin endpoint at the origin root is not a path prefix. Do not strip the first path
@@ -148,7 +147,7 @@ const getApiSurface = (apiPath: string): ApiSurface => {
   }
 
   // Only the OpenAPI document itself is public. Nested paths must stay management.
-  if (apiPath === '/swagger.json') {
+  if (lowerPath === '/swagger.json') {
     return 'anonymous';
   }
 
@@ -170,9 +169,7 @@ const getRootSurface = (path: string): ApiSurface => {
     return 'account';
   }
 
-  return (
-    rootSurfacePrefixes.find(([prefix]) => matchesPrefix(lowerPath, prefix))?.[1] ?? 'experience'
-  );
+  return rootSurfacePrefixes.find(([prefix]) => matchesPrefix(path, prefix))?.[1] ?? 'experience';
 };
 
 /**
@@ -200,9 +197,7 @@ export const resolveSurface = (
     return 'status';
   }
 
-  const lowerPath = path.toLowerCase();
-
-  if (lowerPath === '/api' || lowerPath.startsWith('/api/')) {
+  if (matchesPrefix(path, '/api')) {
     return getApiSurface(normalizePathname(path.slice('/api'.length)));
   }
 
@@ -284,13 +279,16 @@ const deriveRoute = (
   return result === '/' ? undefined : result;
 };
 
-const annotateResponse = (
-  ctx: Context,
-  span: Span,
-  requestPath: string,
-  tenantId: string | undefined,
-  completed: boolean
-): void => {
+type RequestTrace = {
+  readonly span: Span;
+  readonly requestPath: string;
+  readonly completed: boolean;
+  readonly tenantId?: string;
+};
+
+const annotateResponse = (ctx: Context, requestTrace: RequestTrace): void => {
+  const { span, requestPath, tenantId, completed } = requestTrace;
+
   if (!span.isRecording()) {
     return;
   }
@@ -316,10 +314,9 @@ const annotateResponse = (
 };
 
 /**
- * The HTTP instrumentation only knows the HTTP verb and path in the Koa middleware chain; the
- * instrumented handler is not the child of a recording span. The standard OTel API does not
- * expose a way to obtain the context's span, so rely on the active span's SDK-specific `kind`
- * field. If it is absent or not a server span, skip annotation instead of guessing.
+ * The standard OTel API can read the active span, but it does not expose a portable span kind or
+ * a reliable way to identify the original inbound HTTP server span. Rely on the SDK-specific
+ * `kind` field as a best-effort check instead of guessing.
  */
 const getRecordingServerSpan = (): Span | undefined => {
   const span = trace.getActiveSpan();
@@ -333,8 +330,7 @@ const getRecordingServerSpan = (): Span | undefined => {
   return kind === SpanKind.SERVER ? span : undefined;
 };
 
-const requestTraces = new WeakMap<Context, { span: Span; requestPath: string }>();
-const resolvedTenantIds = new WeakMap<Context, string>();
+const requestTraces = new WeakMap<Context, RequestTrace>();
 
 /**
  * Annotate the active inbound server span for a resolved tenant. It is called from the tenant
@@ -359,7 +355,7 @@ export const annotateResolvedTenant = (
   const { span, requestPath } = requestTrace;
   const customDomain = isCustomDomain ? ctx.URL.hostname : undefined;
 
-  resolvedTenantIds.set(ctx, tenantId);
+  requestTraces.set(ctx, { ...requestTrace, tenantId });
 
   span.setAttribute('logto.tenant_id', tenantId);
 
@@ -392,23 +388,27 @@ export const koaTraceAnnotator = async (ctx: Context, next: Next): Promise<void>
   // does not restore it, so the response-time `ctx.path` is not reliable for surface fallback.
   const requestPath = ctx.URL.pathname;
 
-  requestTraces.set(ctx, { span, requestPath });
+  const requestTrace: RequestTrace = { span, requestPath, completed: false };
+
+  requestTraces.set(ctx, requestTrace);
 
   if (typeof ctx.requestId === 'string') {
     span.setAttribute('logto.request_id', ctx.requestId);
   }
 
-  const completedRequests = new WeakSet<Context>();
-
   try {
     await next();
-    completedRequests.add(ctx);
+
+    const currentTrace = requestTraces.get(ctx) ?? requestTrace;
+
+    requestTraces.set(ctx, { ...currentTrace, completed: true });
   } finally {
-    const tenantId = resolvedTenantIds.get(ctx);
+    const currentTrace = requestTraces.get(ctx);
 
     requestTraces.delete(ctx);
-    resolvedTenantIds.delete(ctx);
 
-    annotateResponse(ctx, span, requestPath, tenantId, completedRequests.has(ctx));
+    if (currentTrace) {
+      annotateResponse(ctx, currentTrace);
+    }
   }
 };

@@ -167,27 +167,32 @@ describe('resolveSurface()', () => {
   it.each([
     ['/api/applications', 'management'],
     ['/api', 'management'],
-    ['/API', 'management'],
+    ['/API', 'experience'],
     ['/apiary', 'experience'],
     ['/api/experience/login', 'experience'],
     ['/api/interaction/foo', 'experience'],
     ['/api/my-account', 'account'],
     ['/api/verifications', 'account'],
     ['/api/status', 'status'],
-    ['/API/STATUS', 'status'],
+    ['/api/STATUS', 'status'],
+    ['/API/STATUS', 'experience'],
     ['/api/authn', 'anonymous'],
     ['/api/saml', 'anonymous'],
     ['/api/saml/foo', 'anonymous'],
     ['/api/saml-applications', 'management'],
     ['/api/saml-applications/app1/metadata', 'anonymous'],
     ['/api/saml-applications/app1/callback', 'anonymous'],
+    ['/api/SAML-Applications/app1/metadata', 'anonymous'],
     ['/api/saml-applications/app1/metadata/extra', 'management'],
     ['/api/swagger.json', 'anonymous'],
-    ['/API/SWAGGER.JSON', 'management'],
+    ['/api/SWAGGER.JSON', 'anonymous'],
+    ['/API/SWAGGER.JSON', 'experience'],
+    ['/api/My-Account', 'account'],
     ['/api/swagger.json/extra', 'management'],
     ['/api/.well-known', 'well-known'],
     ['/.well-known/openid-configuration', 'well-known'],
     ['/oidc/token', 'oidc'],
+    ['/OIDC/token', 'experience'],
     ['/me', 'me'],
     ['/account/callback', 'callback'],
     ['/ACCOUNT/CALLBACK', 'callback'],
@@ -197,7 +202,7 @@ describe('resolveSurface()', () => {
     ['/callback/github', 'callback'],
     ['/CALLBACK/github', 'callback'],
     ['/console', 'console'],
-    ['/CONSOLE', 'console'],
+    ['/CONSOLE', 'experience'],
     ['/demo-app', 'demo-app'],
     ['/device-demo-app', 'device-demo-app'],
     ['/', 'experience'],
@@ -291,6 +296,18 @@ describe('resolveSurface()', () => {
       )
     ).toBe('experience');
   });
+
+  it('strips a matched admin endpoint even when the tenant failed to load', () => {
+    configureEnv({ pathBased: true });
+    setAdminUrlSet(['http://localhost:3001/admin']);
+
+    expect(
+      resolveSurface(
+        createContext(200, 'http://localhost:3001/admin/api/status'),
+        '/admin/api/status'
+      )
+    ).toBe('status');
+  });
 });
 
 describe('koaTraceAnnotator()', () => {
@@ -346,6 +363,24 @@ describe('koaTraceAnnotator()', () => {
     expect(span.updateName).not.toHaveBeenCalled();
   });
 
+  it('does not write 500 status when a later throw changes the response to 401', async () => {
+    configureEnv({});
+
+    const app = new Koa();
+    app.silent = true;
+    app.use(koaTraceAnnotator);
+    app.use(async (ctx) => {
+      ctx.status = 500;
+      ctx.throw(401);
+    });
+
+    const response = await request(app.callback()).get('/api/applications');
+
+    expect(response.status).toBe(401);
+    expect(span.attributes['http.response.status_code']).toBeUndefined();
+    expect(span.setStatus).not.toHaveBeenCalled();
+  });
+
   it('records the status for a 401 caught by an inner error handler', async () => {
     configureEnv({});
 
@@ -388,6 +423,23 @@ describe('koaTraceAnnotator()', () => {
 
     expect(span.attributes['http.response.status_code']).toBe(503);
     expect(span.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR });
+  });
+
+  it('annotates the domain health shortcut without tenant or route', async () => {
+    configureEnv({ domainBased: true });
+
+    const app = new Koa();
+    app.use(koaTraceAnnotator);
+    app.use(async (ctx) => {
+      ctx.status = 204;
+    });
+
+    await request(app.callback()).get('/status');
+
+    expect(span.attributes['logto.api_surface']).toBe('status');
+    expect(span.attributes['http.response.status_code']).toBe(204);
+    expect(span.attributes['logto.tenant_id']).toBeUndefined();
+    expect(span.attributes['http.route']).toBeUndefined();
   });
 
   it('does nothing when the dev feature is disabled', async () => {
@@ -454,6 +506,47 @@ describe('koaTraceAnnotator()', () => {
     expect(span.setAttribute).not.toHaveBeenCalled();
   });
 
+  it('does not annotate a non-recording server span', async () => {
+    configureEnv({});
+    span.isRecording.mockReturnValue(false);
+
+    const app = new Koa();
+    app.use(koaTraceAnnotator);
+    app.use(async (ctx) => {
+      ctx.body = 'ok';
+    });
+
+    const response = await request(app.callback()).get('/');
+
+    expect(response.status).toBe(200);
+    expect(span.setAttribute).not.toHaveBeenCalled();
+  });
+
+  it('keeps annotating the entry span after the active span changes', async () => {
+    configureEnv({});
+    const child = createMockSpan();
+    let active = span;
+    getActiveSpan.mockImplementation(() => active as never);
+
+    const app = new Koa();
+    app.use(koaTraceAnnotator);
+    app.use(async (ctx, next) => {
+      active = child;
+      annotateResolvedTenant(ctx, 'default', false);
+      await next();
+      active = span;
+    });
+    app.use(async (ctx) => {
+      ctx.body = 'ok';
+    });
+
+    await request(app.callback()).get('/api/applications');
+
+    expect(span.attributes['logto.tenant_id']).toBe('default');
+    expect(span.attributes['logto.api_surface']).toBe('management');
+    expect(child.setAttribute).not.toHaveBeenCalled();
+  });
+
   it('does not recapture a server span that appears after the middleware entered', async () => {
     configureEnv({});
     getActiveSpan.mockReturnValueOnce(null).mockReturnValue(span);
@@ -515,7 +608,7 @@ describe('koaTraceAnnotator()', () => {
       isCustomDomain: true,
     });
 
-    await request(app.callback()).get('/callback/github').set('host', 'tenant.example.com');
+    await request(app.callback()).get('/callback/github').set('host', 'Tenant.Example.COM:8443');
 
     expect(span.attributes['logto.tenant_id']).toBe('tenant-1');
     expect(span.attributes['logto.custom_domain']).toBe('tenant.example.com');
@@ -616,7 +709,7 @@ describe('koaTraceAnnotator()', () => {
     expect(span.attributes['logto.api_surface']).toBe('management');
   });
 
-  it('annotates the same span exactly once per request', async () => {
+  it('keeps stable attributes when the tenant helper is called twice', async () => {
     configureEnv({});
 
     const app = new Koa();
@@ -635,6 +728,7 @@ describe('koaTraceAnnotator()', () => {
     expect(span.attributes['logto.tenant_id']).toBe('default');
     expect(span.attributes['logto.api_surface']).toBe('management');
     expect(span.attributes['http.response.status_code']).toBe(200);
+    expect(getActiveSpan).toHaveBeenCalledTimes(1);
   });
 });
 /* eslint-enable max-lines, @silverhand/fp/no-let, @silverhand/fp/no-mutation */
