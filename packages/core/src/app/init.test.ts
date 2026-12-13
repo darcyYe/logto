@@ -9,6 +9,7 @@ const { jest } = import.meta;
 const getTenantId = jest.fn();
 const tenantPoolGet = jest.fn();
 const trackException = jest.fn();
+const annotateResolvedTenant = jest.fn();
 
 class TenantNotFoundError extends Error {}
 
@@ -27,6 +28,11 @@ jest.unstable_mockModule('#src/tenants/index.js', () => ({
 
 jest.unstable_mockModule('#src/utils/tenant.js', () => ({
   getTenantId,
+}));
+
+jest.unstable_mockModule('#src/middleware/koa-tracing.js', () => ({
+  annotateResolvedTenant,
+  koaTraceAnnotator: async (ctx: unknown, next: () => Promise<void>) => next(),
 }));
 
 const initI18n = await pickDefault(import('../i18n/init.js'));
@@ -64,5 +70,30 @@ describe('App Init', () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it('does not annotate a tenant when the tenant ID cannot be resolved', async () => {
+    getTenantId.mockResolvedValueOnce([undefined, false]);
+
+    const app = new Koa();
+    await initApp(app);
+
+    const response = await request(app.callback()).get('/unknown-tenant/api/status');
+
+    expect(response.status).toBe(404);
+    expect(annotateResolvedTenant).not.toHaveBeenCalled();
+  });
+
+  it('does not annotate a tenant when the tenant cannot be found', async () => {
+    getTenantId.mockResolvedValueOnce(['unknown-tenant', false]);
+    tenantPoolGet.mockRejectedValueOnce(new TenantNotFoundError());
+
+    const app = new Koa();
+    await initApp(app);
+
+    const response = await request(app.callback()).get('/api/status');
+
+    expect(response.status).toBe(404);
+    expect(annotateResolvedTenant).not.toHaveBeenCalled();
   });
 });

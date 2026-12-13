@@ -1,5 +1,6 @@
 import { adminTenantId } from '@logto/schemas';
-import { trace, SpanStatusCode } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import type { Span } from '@opentelemetry/api';
 import type { Context, Next } from 'koa';
 
 import { EnvSet } from '#src/env-set/index.js';
@@ -21,27 +22,20 @@ type ApiSurface =
 const wildcardRoutes = new Set(['([^/]*)', '(.+)', '(.*)', '*', '/*']);
 
 /**
+ * Anonymous SAML application routes are mounted at
+ * `/api/saml-applications/:applicationId/(metadata|callback)`.
+ */
+const samlApplicationAnonymousPath = /^\/saml-applications\/[^/]+\/(?:metadata|callback)$/i;
+
+/**
  * Paths that are mounted below the tenant app, mapped to the API surface they represent. The
  * list is ordered from the most specific to the least specific; matching happens on whole path
  * segments so `/apiary` does not match `/api`.
  */
-const surfacePrefixes: ReadonlyArray<readonly [string, ApiSurface]> = [
-  ['/api/experience', 'experience'],
-  ['/api/interaction', 'experience'],
-  ['/api/my-account', 'account'],
-  ['/api/verifications', 'account'],
-  ['/api/status', 'status'],
-  ['/api/authn', 'anonymous'],
-  ['/api/saml-applications', 'anonymous'],
-  ['/api/saml', 'anonymous'],
-  ['/api/.well-known', 'well-known'],
-  ['/api', 'management'],
+const rootSurfacePrefixes: ReadonlyArray<readonly [string, ApiSurface]> = [
   ['/.well-known', 'well-known'],
   ['/oidc', 'oidc'],
   ['/me', 'me'],
-  ['/account/callback', 'callback'],
-  ['/callback', 'callback'],
-  ['/account', 'account'],
   ['/console', 'console'],
   ['/device-demo-app', 'device-demo-app'],
   ['/demo-app', 'demo-app'],
@@ -78,36 +72,107 @@ const stripFirstSegment = (path: string): string => {
   return normalizePathname(`/${segments.slice(2).join('/')}`);
 };
 
-/**
- * The admin URL can carry a path prefix that is not the admin tenant ID (for example
- * `https://example.com/admin-console`). Pick the longest configured prefix so the surface is
- * resolved against the actual tenant-relative path.
- */
-const getAdminPathPrefix = (path: string): string | undefined =>
-  EnvSet.values.adminUrlSet
-    .deduplicated()
-    .map(({ pathname }) => normalizePathname(pathname))
-    .filter((prefix) => prefix !== '/' && matchesPrefix(path, prefix))
-    .toSorted((left, right) => right.length - left.length)[0];
+const isEndpointOf = (url: URL, endpoint: URL): boolean => {
+  if (url.origin !== endpoint.origin) {
+    return false;
+  }
 
-const stripTenantPrefix = (path: string, tenantId?: string): string => {
+  const prefix = normalizePathname(endpoint.pathname);
+
+  return prefix === '/' || matchesPrefix(normalizePathname(url.pathname), prefix);
+};
+
+const findEndpoint = (url: URL, endpoints: readonly URL[]): URL | undefined =>
+  endpoints.find((endpoint) => isEndpointOf(url, endpoint));
+
+/**
+ * Mirror the tenant resolver's path-based endpoint matching order. `getTenantId` checks the
+ * first matching endpoint in `urlSet`, which is not necessarily the longest endpoint (for
+ * example the local endpoint is `http://localhost:3001/` and the configured endpoint is
+ * `http://localhost:3001/prefix`), so the surface resolver must not choose the longest match.
+ */
+const stripTenantPrefix = (path: string, tenantId: string | undefined, url: URL): string => {
   if (!EnvSet.values.isPathBasedMultiTenancy) {
     return path;
   }
 
+  const adminEndpoint = findEndpoint(url, EnvSet.values.adminUrlSet.deduplicated());
+
+  if (tenantId === adminTenantId && adminEndpoint) {
+    const adminPrefix = normalizePathname(adminEndpoint.pathname);
+
+    // An admin endpoint at the origin root is not a path prefix. Do not strip the first path
+    // segment in that case; the app receives the original path.
+    return adminPrefix === '/' ? path : stripPrefix(path, adminPrefix);
+  }
+
+  const endpoint = findEndpoint(url, EnvSet.values.urlSet.deduplicated());
+  const endpointPrefix = endpoint ? normalizePathname(endpoint.pathname) : undefined;
+  const pathWithoutEndpoint =
+    endpointPrefix && endpointPrefix !== '/' ? stripPrefix(path, endpointPrefix) : path;
+
   // The tenant did not resolve (404). The first segment is the best available approximation of
   // the tenant prefix; this is only used for the surface label, never for authorization.
   if (!tenantId) {
-    return stripFirstSegment(path);
+    return stripFirstSegment(pathWithoutEndpoint);
   }
 
-  const adminPathPrefix = getAdminPathPrefix(path);
+  return stripPrefix(pathWithoutEndpoint, `/${tenantId}`);
+};
 
-  if (adminPathPrefix && tenantId === adminTenantId) {
-    return stripPrefix(path, adminPathPrefix);
+const getApiSurface = (apiPath: string): ApiSurface => {
+  const lowerPath = apiPath.toLowerCase();
+
+  if (matchesPrefix(lowerPath, '/experience') || matchesPrefix(lowerPath, '/interaction')) {
+    return 'experience';
   }
 
-  return stripPrefix(path, `/${tenantId}`);
+  if (matchesPrefix(lowerPath, '/my-account') || matchesPrefix(lowerPath, '/verifications')) {
+    return 'account';
+  }
+
+  if (matchesPrefix(lowerPath, '/status')) {
+    return 'status';
+  }
+
+  if (matchesPrefix(lowerPath, '/authn')) {
+    return 'anonymous';
+  }
+
+  if (samlApplicationAnonymousPath.test(apiPath)) {
+    return 'anonymous';
+  }
+
+  if (matchesPrefix(lowerPath, '/saml')) {
+    return 'anonymous';
+  }
+
+  // Only the OpenAPI document itself is public. Nested paths must stay management.
+  if (apiPath === '/swagger.json') {
+    return 'anonymous';
+  }
+
+  if (matchesPrefix(lowerPath, '/.well-known')) {
+    return 'well-known';
+  }
+
+  return 'management';
+};
+
+const getRootSurface = (path: string): ApiSurface => {
+  const lowerPath = path.toLowerCase();
+
+  if (matchesPrefix(lowerPath, '/account/callback') || matchesPrefix(lowerPath, '/callback')) {
+    return 'callback';
+  }
+
+  if (matchesPrefix(path, '/account')) {
+    return 'account';
+  }
+
+  return (
+    rootSurfacePrefixes.find(([prefix]) => matchesPrefix(lowerPath, prefix))?.[1] ?? 'experience'
+  );
 };
 
 /**
@@ -123,7 +188,9 @@ export const resolveSurface = (
   requestPath: string,
   tenantId?: string
 ): ApiSurface => {
-  const path = normalizePathname(stripTenantPrefix(normalizePathname(requestPath), tenantId));
+  const path = normalizePathname(
+    stripTenantPrefix(normalizePathname(requestPath), tenantId, ctx.URL)
+  );
 
   if (
     EnvSet.values.isDomainBasedMultiTenancy &&
@@ -133,13 +200,13 @@ export const resolveSurface = (
     return 'status';
   }
 
-  return surfacePrefixes.find(([prefix]) => matchesPrefix(path, prefix))?.[1] ?? 'experience';
-};
+  const lowerPath = path.toLowerCase();
 
-const getResolvedTenantId = (ctx: Context): string | undefined => {
-  const { tenantId }: { tenantId?: unknown } = ctx.state;
+  if (lowerPath === '/api' || lowerPath.startsWith('/api/')) {
+    return getApiSurface(normalizePathname(path.slice('/api'.length)));
+  }
 
-  return typeof tenantId === 'string' ? tenantId : undefined;
+  return getRootSurface(path);
 };
 
 const getRouteTemplate = (ctx: Context): string | undefined => {
@@ -191,7 +258,11 @@ const getTenantPrefix = (
   return `/${tenantId}`;
 };
 
-const deriveRoute = (ctx: Context, requestPath: string): string | undefined => {
+const deriveRoute = (
+  ctx: Context,
+  requestPath: string,
+  tenantId: string | undefined
+): string | undefined => {
   const route = getRouteTemplate(ctx);
 
   if (!route) {
@@ -200,7 +271,7 @@ const deriveRoute = (ctx: Context, requestPath: string): string | undefined => {
 
   const mountPath = getMountPath(ctx);
   const fullPath = mountPath ? joinPaths(mountPath, route) : normalizePathname(route);
-  const tenantPrefix = getTenantPrefix(mountPath, getResolvedTenantId(ctx));
+  const tenantPrefix = getTenantPrefix(mountPath, tenantId);
 
   if (!tenantPrefix || !mountPath) {
     return fullPath === '/' ? undefined : fullPath;
@@ -213,24 +284,29 @@ const deriveRoute = (ctx: Context, requestPath: string): string | undefined => {
   return result === '/' ? undefined : result;
 };
 
-const annotateResponse = (ctx: Context, requestPath: string): void => {
-  const span = trace.getActiveSpan();
-
-  if (!span?.isRecording()) {
+const annotateResponse = (
+  ctx: Context,
+  span: Span,
+  requestPath: string,
+  tenantId: string | undefined,
+  completed: boolean
+): void => {
+  if (!span.isRecording()) {
     return;
   }
 
-  const route = deriveRoute(ctx, requestPath);
+  const route = deriveRoute(ctx, requestPath, tenantId);
 
   if (route) {
     span.setAttribute('http.route', route);
     span.updateName(`${ctx.method} ${route}`);
   }
 
-  span.setAttribute(
-    'logto.api_surface',
-    resolveSurface(ctx, requestPath, getResolvedTenantId(ctx))
-  );
+  span.setAttribute('logto.api_surface', resolveSurface(ctx, requestPath, tenantId));
+
+  if (!completed) {
+    return;
+  }
 
   span.setAttribute('http.response.status_code', ctx.status);
 
@@ -238,6 +314,27 @@ const annotateResponse = (ctx: Context, requestPath: string): void => {
     span.setStatus({ code: SpanStatusCode.ERROR });
   }
 };
+
+/**
+ * The HTTP instrumentation only knows the HTTP verb and path in the Koa middleware chain; the
+ * instrumented handler is not the child of a recording span. The standard OTel API does not
+ * expose a way to obtain the context's span, so rely on the active span's SDK-specific `kind`
+ * field. If it is absent or not a server span, skip annotation instead of guessing.
+ */
+const getRecordingServerSpan = (): Span | undefined => {
+  const span = trace.getActiveSpan();
+
+  if (!span?.isRecording()) {
+    return;
+  }
+
+  const kind: unknown = Reflect.get(span, 'kind');
+
+  return kind === SpanKind.SERVER ? span : undefined;
+};
+
+const requestTraces = new WeakMap<Context, { span: Span; requestPath: string }>();
+const resolvedTenantIds = new WeakMap<Context, string>();
 
 /**
  * Annotate the active inbound server span for a resolved tenant. It is called from the tenant
@@ -253,17 +350,16 @@ export const annotateResolvedTenant = (
     return;
   }
 
-  const span = trace.getActiveSpan();
+  const requestTrace = requestTraces.get(ctx);
 
-  if (!span?.isRecording()) {
+  if (!requestTrace?.span.isRecording()) {
     return;
   }
 
+  const { span, requestPath } = requestTrace;
   const customDomain = isCustomDomain ? ctx.URL.hostname : undefined;
 
-  // This field is only read by the tracing middleware's `finally`; it is not written when
-  // tracing is disabled or the span is not recording.
-  ctx.state.tenantId = tenantId;
+  resolvedTenantIds.set(ctx, tenantId);
 
   span.setAttribute('logto.tenant_id', tenantId);
 
@@ -271,7 +367,7 @@ export const annotateResolvedTenant = (
     span.setAttribute('logto.custom_domain', customDomain);
   }
 
-  span.setAttribute('logto.api_surface', resolveSurface(ctx, ctx.URL.pathname, tenantId));
+  span.setAttribute('logto.api_surface', resolveSurface(ctx, requestPath, tenantId));
 };
 
 /**
@@ -285,9 +381,9 @@ export const koaTraceAnnotator = async (ctx: Context, next: Next): Promise<void>
     return;
   }
 
-  const span = trace.getActiveSpan();
+  const span = getRecordingServerSpan();
 
-  if (!span?.isRecording()) {
+  if (!span) {
     await next();
     return;
   }
@@ -296,13 +392,23 @@ export const koaTraceAnnotator = async (ctx: Context, next: Next): Promise<void>
   // does not restore it, so the response-time `ctx.path` is not reliable for surface fallback.
   const requestPath = ctx.URL.pathname;
 
+  requestTraces.set(ctx, { span, requestPath });
+
   if (typeof ctx.requestId === 'string') {
     span.setAttribute('logto.request_id', ctx.requestId);
   }
 
+  const completedRequests = new WeakSet<Context>();
+
   try {
     await next();
+    completedRequests.add(ctx);
   } finally {
-    annotateResponse(ctx, requestPath);
+    const tenantId = resolvedTenantIds.get(ctx);
+
+    requestTraces.delete(ctx);
+    resolvedTenantIds.delete(ctx);
+
+    annotateResponse(ctx, span, requestPath, tenantId, completedRequests.has(ctx));
   }
 };
