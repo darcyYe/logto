@@ -1,5 +1,6 @@
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import type { Span } from '@opentelemetry/api';
+import type { Optional } from '@silverhand/essentials';
 import type { Context, Next } from 'koa';
 
 import { EnvSet } from '#src/env-set/index.js';
@@ -81,7 +82,7 @@ const isEndpointOf = (url: URL, endpoint: URL): boolean => {
   return prefix === '/' || matchesPrefix(normalizePathname(url.pathname), prefix);
 };
 
-const findEndpoint = (url: URL, endpoints: readonly URL[]): URL | undefined =>
+const findEndpoint = (url: URL, endpoints: readonly URL[]): Optional<URL> =>
   endpoints.find((endpoint) => isEndpointOf(url, endpoint));
 
 /**
@@ -90,7 +91,7 @@ const findEndpoint = (url: URL, endpoints: readonly URL[]): URL | undefined =>
  * example the local endpoint is `http://localhost:3001/` and the configured endpoint is
  * `http://localhost:3001/prefix`), so the surface resolver must not choose the longest match.
  */
-const stripTenantPrefix = (path: string, tenantId: string | undefined, url: URL): string => {
+const stripTenantPrefix = (path: string, tenantId: Optional<string>, url: URL): string => {
   if (!EnvSet.values.isPathBasedMultiTenancy) {
     return path;
   }
@@ -204,7 +205,7 @@ export const resolveSurface = (
   return getRootSurface(path);
 };
 
-const getRouteTemplate = (ctx: Context): string | undefined => {
+const getRouteTemplate = (ctx: Context): Optional<string> => {
   const route: unknown = ctx._matchedRoute;
 
   if (typeof route !== 'string' || wildcardRoutes.has(route) || route.includes('([^/]*)')) {
@@ -236,16 +237,16 @@ const shouldStripTenantPrefix = (
   return routeRepeatsMount || !innerMountRepeats;
 };
 
-const getMountPath = (ctx: Context): string | undefined => {
+const getMountPath = (ctx: Context): Optional<string> => {
   const value: unknown = ctx.mountPath;
 
   return typeof value === 'string' ? normalizePathname(value) : undefined;
 };
 
 const getTenantPrefix = (
-  mountPath: string | undefined,
-  tenantId: string | undefined
-): string | undefined => {
+  mountPath: Optional<string>,
+  tenantId: Optional<string>
+): Optional<string> => {
   if (!EnvSet.values.isPathBasedMultiTenancy || !tenantId || mountPath !== `/${tenantId}`) {
     return;
   }
@@ -256,8 +257,8 @@ const getTenantPrefix = (
 const deriveRoute = (
   ctx: Context,
   requestPath: string,
-  tenantId: string | undefined
-): string | undefined => {
+  tenantId: Optional<string>
+): Optional<string> => {
   const route = getRouteTemplate(ctx);
 
   if (!route) {
@@ -318,7 +319,7 @@ const annotateResponse = (ctx: Context, requestTrace: RequestTrace): void => {
  * a reliable way to identify the original inbound HTTP server span. Rely on the SDK-specific
  * `kind` field as a best-effort check instead of guessing.
  */
-const getRecordingServerSpan = (): Span | undefined => {
+const getRecordingServerSpan = (): Optional<Span> => {
   const span = trace.getActiveSpan();
 
   if (!span?.isRecording()) {
